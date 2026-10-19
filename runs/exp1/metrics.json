@@ -1,0 +1,46 @@
+{
+  "mode": "alert_vs_drowsy",
+  "best_epoch": 5,
+  "clip_acc": 0.738562091503268,
+  "clip_macro_f1": 0.7330425299890949,
+  "majority_baseline_acc": 0.5212418300653595,
+  "video_acc_majority": 0.75,
+  "n_test_videos": 8,
+  "report": {
+    "Engaged": {
+      "precision": 0.7878787878787878,
+      "recall": 0.621160409556314,
+      "f1-score": 0.6946564885496184,
+      "support": 293.0
+    },
+    "Fatigued": {
+      "precision": 0.7086614173228346,
+      "recall": 0.8463949843260188,
+      "f1-score": 0.7714285714285715,
+      "support": 319.0
+    },
+    "accuracy": 0.738562091503268,
+    "macro avg": {
+      "precision": 0.7482701026008112,
+      "recall": 0.7337776969411665,
+      "f1-score": 0.7330425299890949,
+      "support": 612.0
+    },
+    "weighted avg": {
+      "precision": 0.7465873806772371,
+      "recall": 0.738562091503268,
+      "f1-score": 0.7346733095273733,
+      "support": 612.0
+    }
+  },
+  "confusion": [
+    [
+      182,
+      111
+    ],
+    [
+      49,
+      270
+    ]
+  ]
+}
