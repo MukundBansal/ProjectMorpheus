@@ -113,13 +113,22 @@ python train.py --synthetic --epochs 5
 
 ---
 
-## 🎥 Live Webcam Demo
+## 🎥 Live Webcam & Web Demos
 
-Run the interactive real-time inference script on your webcam or a video file. It includes:
-- **Haar Cascade Face Detection**: Automatically isolates and tracks the driver/student's face.
-- **Real-Time HUD**: Displays live FPS, sliding window buffer progress, probability bars, and safety alerts.
-- **Pretrained Checkpoint**: Automatically loads the included weights (`runs/exp1/morpheus_best.pt`).
+Morpheus provides two ways to run live inference using the pretrained model:
 
+### Option 1: Interactive Browser Web App (Recommended)
+Launch the FastAPI-powered web application:
+```bash
+python web_demo.py
+```
+Then open **[http://127.0.0.1:8080](http://127.0.0.1:8080)** in your browser. Features include:
+- **Real-Time Webcam Feed**: Ingests webcam stream, tracks face, and computes rolling 16-frame cognitive inference.
+- **Audible Alert System**: Synthesizes real-time alert chimes when sustained fatigue is detected.
+- **Video File Analysis**: Drag-and-drop `.mp4` or `.mov` files to compute temporal drift timelines and overall session scores.
+
+### Option 2: Native OpenCV Desktop Window
+Run the native desktop window directly in your terminal:
 ```bash
 # Run real-time webcam demo
 python infer_webcam.py
