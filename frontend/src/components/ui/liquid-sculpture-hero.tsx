@@ -326,14 +326,17 @@ void main(){
   vec3 col = tx.rgb;
   vec2 e = smoothstep(vec2(0.0), vec2(0.004,0.01), suv) * smoothstep(vec2(1.0), vec2(0.996,0.99), suv);
   // cut-out images carry their own alpha; flat-background images are keyed by colour
-  float key = uAlphaMode > 0.5 ? tx.a : smoothstep(0.012, 0.05, length(col-uImgBg));
-  float k = key*e.x*e.y;
+  float dist = length(col - uImgBg);
+  float key = uAlphaMode > 0.5 ? tx.a : smoothstep(0.035, 0.085, dist);
+  float k = key * e.x * e.y;
   float E = energyAt(rp, uMouse, uRadius, uPresence, fl.b);
-  float show = (1.0 - max(E, uRest))*uIntroVis;
-  vec3 mat = uAlphaMode > 0.5 ? col : col*(uBg/max(uImgBg, vec3(0.001)));
+  float show = (1.0 - max(E, uRest)) * uIntroVis;
+  float isDarkBg = (uBg.r * 0.2126 + uBg.g * 0.7152 + uBg.b * 0.0722) < 0.45 ? 1.0 : 0.0;
+  // in dark mode, preserve full brightness and crisp metallic highlights rather than squashing by uBg/uImgBg
+  vec3 mat = (uAlphaMode > 0.5 || isDarkBg > 0.5) ? col : col * (uBg / max(uImgBg, vec3(0.001)));
   // premultiplied: empty areas stay transparent so the page (and the backdrop word) shows through
-  float A = k*show;
-  o = vec4(mat*A, A);
+  float A = k * show;
+  o = vec4(mat * A, A);
 }
 `
 
@@ -929,6 +932,8 @@ class LiquidEngine {
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     gl.viewport(0, 0, this.canvas.width, this.canvas.height)
+    gl.clearColor(0, 0, 0, 0)
+    gl.clear(gl.COLOR_BUFFER_BIT)
     gl.bindVertexArray(this.vao)
     gl.disable(gl.BLEND)
 
@@ -988,8 +993,8 @@ class LiquidEngine {
     gl.uniform1f(P.u.uStreak, (o.streaks ? 1 : 0) * (0.45 + 0.55 * introVis))
     gl.uniform1f(P.u.uIntroVis, introVis)
     gl.uniform1f(P.u.uRest, rest)
-    gl.uniform1f(P.u.uDpr, dpr)
-    if (this.alphaMode) gl.uniform3f(P.u.uTint, 1, 1, 1)
+    const isDarkBg = (br * 0.2126 + bg * 0.7152 + bb * 0.0722) < 0.45
+    if (this.alphaMode || isDarkBg) gl.uniform3f(P.u.uTint, 1, 1, 1)
     else gl.uniform3f(P.u.uTint, br / Math.max(ir, 0.001), bg / Math.max(ig, 0.001), bb / Math.max(ib, 0.001))
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.n)
     gl.disable(gl.BLEND)
@@ -1053,6 +1058,10 @@ export interface SculptureHeroProps {
   darkBackground?: string
   /** Theme on load. */
   theme?: "light" | "dark"
+  /** Controlled theme mode */
+  mode?: "light" | "dark"
+  /** Callback when theme toggles */
+  onThemeChange?: (mode: "light" | "dark") => void
   /** Show the light/dark switch in the nav. */
   themeToggle?: boolean
   textColor?: string
@@ -1194,7 +1203,7 @@ const CSS = `
 .sh-root[data-swap="1"] .sh-canvas{opacity:0;transition-duration:.25s}
 .sh-root[data-swap="1"] .sh-fallback{opacity:0;transition-duration:.25s}
 .sh-backdrop{position:absolute;left:50%;z-index:0;transform:translate(-50%,-50%);white-space:nowrap;pointer-events:none;user-select:none;
-  font-family:var(--sh-head);font-weight:600;letter-spacing:-.06em;line-height:.8;color:color-mix(in srgb,var(--sh-fg) 5%,transparent)}
+  font-family:var(--sh-head);font-weight:600;letter-spacing:-.06em;line-height:.8;text-transform:uppercase;color:color-mix(in srgb,var(--sh-fg) 7%,transparent)}
 .sh-nav{position:relative;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:24px;
   padding:26px clamp(20px,3.2cqw,48px) 0}
 .sh-brand{font-family:var(--sh-head);font-weight:600;font-size:17px;letter-spacing:-.02em;color:inherit;text-decoration:none}
@@ -1346,6 +1355,8 @@ export default function SculptureHero(props: SculptureHeroProps) {
     hintTouch = DEFAULTS.hintTouch,
     background: lightBackground = DEFAULTS.background,
     darkBackground = DEFAULTS.darkBackground,
+    mode: controlledMode,
+    onThemeChange,
     theme = "light",
     themeToggle = true,
     textColor,
@@ -1399,8 +1410,12 @@ export default function SculptureHero(props: SculptureHeroProps) {
     y: sculptureY,
   }
 
-  const [mode, setMode] = React.useState<"light" | "dark">(theme)
-  React.useEffect(() => setMode(theme), [theme])
+  const [internalMode, setInternalMode] = React.useState<"light" | "dark">(controlledMode ?? theme)
+  React.useEffect(() => {
+    if (controlledMode !== undefined) setInternalMode(controlledMode)
+    else setInternalMode(theme)
+  }, [controlledMode, theme])
+  const mode = controlledMode ?? internalMode
   const background = mode === "dark" ? darkBackground : lightBackground
   const bgRgb = React.useMemo(() => hexToRgb(background, [0.92, 0.91, 0.9]), [background])
   // text follows the background unless set: light on dark grounds, dark on light ones
@@ -1679,7 +1694,11 @@ export default function SculptureHero(props: SculptureHeroProps) {
                   type="button"
                   className="sh-theme"
                   aria-label={mode === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-                  onClick={() => setMode((m) => (m === "dark" ? "light" : "dark"))}
+                  onClick={() => {
+                    const next = mode === "dark" ? "light" : "dark"
+                    setInternalMode(next)
+                    onThemeChange?.(next)
+                  }}
                 >
                   {mode === "dark" ? <SunIcon /> : <MoonIcon />}
                 </button>
