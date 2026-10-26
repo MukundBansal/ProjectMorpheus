@@ -79,3 +79,4 @@ raw_data/
 *.ckpt
 *.bin
 !runs/exp1/morpheus_best.pt
+*.task

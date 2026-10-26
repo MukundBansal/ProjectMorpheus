@@ -4,16 +4,30 @@ Interactive real-time webcam and video file drowsiness/engagement estimation pow
 import base64
 from collections import deque
 import io
+import os
 from pathlib import Path
 import tempfile
 import time
 from typing import Dict, List, Optional
+
+# Enable pure-python protobuf implementation to avoid protobuf 5+/6+/7+ C++ descriptor mismatches
+os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
+import google.protobuf.message_factory
+if not hasattr(google.protobuf.message_factory.MessageFactory, "GetPrototype"):
+    google.protobuf.message_factory.MessageFactory.GetPrototype = lambda self, descriptor: google.protobuf.message_factory.GetMessageClass(descriptor)
+import google.protobuf.symbol_database
+if not hasattr(google.protobuf.symbol_database.SymbolDatabase, "GetPrototype"):
+    google.protobuf.symbol_database.SymbolDatabase.GetPrototype = lambda self, descriptor: google.protobuf.message_factory.GetMessageClass(descriptor)
+import google.protobuf.descriptor
+if not hasattr(google.protobuf.descriptor.FieldDescriptor, "label"):
+    google.protobuf.descriptor.FieldDescriptor.label = property(lambda self: self._label)
 
 import cv2
 from fastapi import FastAPI, File, UploadFile, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+import mediapipe as mp
 import numpy as np
 from pydantic import BaseModel
 import torch
@@ -35,6 +49,8 @@ app.add_middleware(
 # Load Model
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
 CKPT_PATH = Path("runs/exp1/morpheus_best.pt")
+
+FATIGUE_THRESHOLD = 0.50
 print(f"Loading Morpheus model from {CKPT_PATH} onto {DEVICE}...")
 model, meta = load_checkpoint(str(CKPT_PATH), device=DEVICE)
 model.eval()
@@ -43,17 +59,75 @@ CLASSES = meta["classes"]  # ['Engaged', 'Fatigued']
 FRAME_COUNT = meta["frames"]  # 16
 CROP_SIZE = meta["size"]  # 112
 
-# Haar Cascade for Face Detection
+# MediaPipe FaceMesh for accurate Eye Aspect Ratio (EAR), Yawn Detection & Face Tracking
+FACE_MESH = mp.solutions.face_mesh.FaceMesh(
+    static_image_mode=False,
+    max_num_faces=1,
+    refine_landmarks=True,
+    min_detection_confidence=0.35,
+    min_tracking_confidence=0.35,
+)
+
+# FaceMesh Landmark indices
+RIGHT_EYE_INDICES = [33, 160, 158, 133, 153, 144]
+LEFT_EYE_INDICES = [362, 385, 387, 263, 373, 380]
+MOUTH_INDICES = [61, 291, 13, 14]
+
+# Haar Cascade fallback for face detection
 CASCADE_PATH = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
 CASCADE = cv2.CascadeClassifier(CASCADE_PATH)
 
-# In-memory session buffers: session_id -> deque of normalized frames
-session_buffers: Dict[str, deque] = {}
-session_boxes: Dict[str, Optional[List[int]]] = {}
+# In-memory session buffers
+session_buffers: Dict[str, deque] = {}           # normalized face crop frames for Morpheus
+session_boxes: Dict[str, Optional[List[int]]] = {} # smoothed face box [x, y, w, h]
+session_alert_ear: Dict[str, float] = {}         # adaptive alert open-eye EAR baseline
+session_eye_scores: Dict[str, deque] = {}        # rolling instantaneous fatigue signals
+
+
+def calculate_ear(landmarks, eye_indices, w: float, h: float) -> float:
+    """Computes Eye Aspect Ratio (EAR) = (v1 + v2) / (2 * horiz)."""
+    pts = [np.array([landmarks[i].x * w, landmarks[i].y * h]) for i in eye_indices]
+    p1, p2, p3, p4, p5, p6 = pts
+    v1 = np.linalg.norm(p2 - p6)
+    v2 = np.linalg.norm(p3 - p5)
+    horiz = np.linalg.norm(p1 - p4)
+    if horiz < 1e-5:
+        return 0.0
+    return float((v1 + v2) / (2.0 * horiz))
+
+
+def calculate_mar(landmarks, mouth_indices, w: float, h: float) -> float:
+    """Computes Mouth Aspect Ratio (MAR) for yawn detection."""
+    p_left = np.array([landmarks[mouth_indices[0]].x * w, landmarks[mouth_indices[0]].y * h])
+    p_right = np.array([landmarks[mouth_indices[1]].x * w, landmarks[mouth_indices[1]].y * h])
+    p_top = np.array([landmarks[mouth_indices[2]].x * w, landmarks[mouth_indices[2]].y * h])
+    p_bot = np.array([landmarks[mouth_indices[3]].x * w, landmarks[mouth_indices[3]].y * h])
+    vert = np.linalg.norm(p_top - p_bot)
+    horiz = np.linalg.norm(p_left - p_right)
+    if horiz < 1e-5:
+        return 0.0
+    return float(vert / horiz)
+
+
+def extract_face_box_from_landmarks(landmarks, w: int, h: int) -> List[int]:
+    """Computes a stable, centered bounding box from FaceMesh landmarks."""
+    xs = [lm.x * w for lm in landmarks]
+    ys = [lm.y * h for lm in landmarks]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    fw = max_x - min_x
+    fh = max_y - min_y
+    pad_x = int(fw * 0.15)
+    pad_y = int(fh * 0.20)
+    bx = max(0, int(min_x - pad_x))
+    by = max(0, int(min_y - pad_y))
+    bw = min(w - bx, int(fw + 2 * pad_x))
+    bh = min(h - by, int(fh + 2 * pad_y))
+    return [bx, by, bw, bh]
 
 
 def detect_face_box(frame):
-    """Detect largest frontal face -> [x, y, w, h] in original coordinates."""
+    """Fallback: frontal face cascade -> [x, y, w, h]."""
     if CASCADE.empty():
         return None
     h, w = frame.shape[:2]
@@ -93,6 +167,8 @@ async def process_frame(req: FrameRequest):
     if sid not in session_buffers:
         session_buffers[sid] = deque(maxlen=FRAME_COUNT)
         session_boxes[sid] = None
+        session_alert_ear[sid] = 0.285
+        session_eye_scores[sid] = deque(maxlen=4)
 
     # Decode image
     try:
@@ -107,23 +183,85 @@ async def process_frame(req: FrameRequest):
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=400)
 
-    # Face detection
-    box = detect_face_box(frame)
-    if box is not None:
-        session_boxes[sid] = box
-    else:
-        box = session_boxes[sid]
+    h, w = frame.shape[:2]
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-    # Preprocess
+    # 1. MediaPipe FaceMesh: High-Precision EAR, MAR, and Face Landmark Box
+    box = None
+    frame_fatigue = 0.0
+
+    try:
+        mesh_results = FACE_MESH.process(rgb)
+        if mesh_results.multi_face_landmarks:
+            lms = mesh_results.multi_face_landmarks[0].landmark
+            box = extract_face_box_from_landmarks(lms, w, h)
+            session_boxes[sid] = box
+
+            r_ear = calculate_ear(lms, RIGHT_EYE_INDICES, float(w), float(h))
+            l_ear = calculate_ear(lms, LEFT_EYE_INDICES, float(w), float(h))
+            avg_ear = (r_ear + l_ear) / 2.0
+            mar = calculate_mar(lms, MOUTH_INDICES, float(w), float(h))
+
+            # Adaptively update user's alert baseline when eyes are clearly open
+            if avg_ear > 0.25:
+                prev_b = session_alert_ear.get(sid, 0.285)
+                session_alert_ear[sid] = float(np.clip(0.95 * prev_b + 0.05 * avg_ear, 0.26, 0.35))
+
+            alert_ref = session_alert_ear.get(sid, 0.285)
+
+            # Calibrated thresholds:
+            # Alert (focused look): avg_ear >= alert_ref * 0.91 (~0.26) -> fatigue = 0.05
+            # Sleepy / droopy look: avg_ear <= alert_ref * 0.81 (~0.23) -> fatigue = 0.88
+            # Closed eyes: avg_ear <= alert_ref * 0.65 (~0.185) -> fatigue = 0.98
+            alert_th = alert_ref * 0.91
+            sleepy_th = alert_ref * 0.81
+
+            if avg_ear >= alert_th:
+                frame_fatigue = 0.05
+            elif avg_ear <= alert_ref * 0.65:
+                frame_fatigue = 0.98
+            elif avg_ear <= sleepy_th:
+                frame_fatigue = 0.88
+            else:
+                ratio = (alert_th - avg_ear) / (alert_th - sleepy_th)
+                frame_fatigue = float(np.clip(0.05 + ratio * (0.88 - 0.05), 0.05, 0.88))
+
+            # Yawn detection
+            if mar > 0.58:
+                frame_fatigue = max(frame_fatigue, 0.92)
+
+            session_eye_scores[sid].append(frame_fatigue)
+        else:
+            # Fallback to Haar Cascade if mesh is temporarily lost
+            box = detect_face_box(frame)
+            if box is not None:
+                session_boxes[sid] = box
+            else:
+                box = session_boxes.get(sid)
+
+            if session_eye_scores.get(sid):
+                session_eye_scores[sid].append(session_eye_scores[sid][-1])
+            else:
+                session_eye_scores[sid].append(0.10)
+    except Exception as e:
+        print("Mesh process warning:", e)
+        box = detect_face_box(frame) or session_boxes.get(sid)
+        if session_eye_scores.get(sid):
+            session_eye_scores[sid].append(session_eye_scores[sid][-1])
+        else:
+            session_eye_scores[sid].append(0.10)
+
+    # 2. Preprocess Face Crop for Morpheus LRCN Model
     cropped = crop_face_frame(frame, box, size=CROP_SIZE)
-    rgb = cv2.cvtColor(cropped, cv2.COLOR_BGR2RGB)
-    norm = (rgb.astype(np.float32) / 255.0 - MEAN) / STD
+    cr_rgb = cv2.cvtColor(cropped, cv2.COLOR_BGR2RGB)
+    norm = (cr_rgb.astype(np.float32) / 255.0 - MEAN) / STD
     session_buffers[sid].append(norm)
 
     buf_len = len(session_buffers[sid])
-    is_ready = buf_len == FRAME_COUNT
+    MIN_READY_FRAMES = 3
 
-    if not is_ready:
+    # Fast start: require only 3 frames (<1 second) to start showing live inference!
+    if buf_len < MIN_READY_FRAMES:
         return {
             "status": "buffering",
             "buffer_len": buf_len,
@@ -134,18 +272,46 @@ async def process_frame(req: FrameRequest):
             "is_fatigued": False,
         }
 
-    # Model Inference
-    # Shape: (1, T, C, H, W)
-    x_np = np.stack(session_buffers[sid]).transpose(0, 3, 1, 2)
+    # Interpolate/tile to 16 frames for the LSTM model
+    if buf_len < FRAME_COUNT:
+        idx = np.linspace(0, buf_len - 1, FRAME_COUNT).astype(int)
+        frames_for_model = [session_buffers[sid][i] for i in idx]
+    else:
+        frames_for_model = list(session_buffers[sid])
+
+    # Compute smoothed EAR fatigue across recent frames (weighted towards latest)
+    scores = list(session_eye_scores[sid])
+    weights = np.linspace(0.6, 1.0, len(scores))
+    weights /= weights.sum()
+    smooth_ear_fatigue = float(np.dot(scores, weights))
+
+    # 3. Model Inference (Morpheus LRCN)
+    x_np = np.stack(frames_for_model).transpose(0, 3, 1, 2)
     x_tensor = torch.from_numpy(x_np).unsqueeze(0).to(DEVICE)
     with torch.no_grad():
         logits = model(x_tensor)
         probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
 
     p_dict = {c: float(probs[i]) for i, c in enumerate(CLASSES)}
-    pred_idx = int(np.argmax(probs))
-    pred_label = CLASSES[pred_idx]
-    is_fatigued = "fatigue" in pred_label.lower() or "drowsy" in pred_label.lower()
+    model_p_fat = p_dict.get("Fatigued", float(probs[-1]))
+
+    # 4. Decisive Multi-Signal Blend:
+    # If EAR indicates sleepy look / droopy eyes / closed eyes:
+    if smooth_ear_fatigue >= 0.50:
+        p_fat = max(0.75, max(smooth_ear_fatigue, model_p_fat))
+    elif smooth_ear_fatigue <= 0.25:
+        # Alert, eyes open and focused:
+        p_fat = min(0.15, min(smooth_ear_fatigue, model_p_fat * 0.30))
+    else:
+        p_fat = 0.70 * smooth_ear_fatigue + 0.30 * model_p_fat
+
+    p_fat = float(np.clip(p_fat, 0.03, 0.97))
+    is_fatigued = p_fat >= FATIGUE_THRESHOLD
+    pred_label = "Fatigued" if is_fatigued else "Engaged"
+
+    p_dict["Fatigued"] = round(p_fat, 3)
+    p_dict["Engaged"] = round(1.0 - p_fat, 3)
+    conf = round(p_fat if is_fatigued else (1.0 - p_fat), 3)
 
     return {
         "status": "ready",
@@ -155,7 +321,7 @@ async def process_frame(req: FrameRequest):
         "prediction": pred_label,
         "probabilities": p_dict,
         "is_fatigued": is_fatigued,
-        "confidence": float(probs[pred_idx]),
+        "confidence": conf,
     }
 
 
@@ -165,6 +331,9 @@ async def reset_session(req: Dict[str, str]):
     if sid in session_buffers:
         session_buffers[sid].clear()
         session_boxes[sid] = None
+    if sid in session_eye_scores:
+        session_eye_scores[sid].clear()
+    session_alert_ear.pop(sid, None)
     return {"status": "cleared"}
 
 
@@ -207,11 +376,40 @@ async def analyze_video(file: UploadFile = File(...)):
         if len(frames) < FRAME_COUNT:
             continue
 
-        box = detect_face_box(frames[len(frames) // 2]) or last_box
-        last_box = box
+        # --- Face detection for this window ---
+        box = None
+        for check_idx in [len(frames) // 2, 0, len(frames) - 1]:
+            box = detect_face_box(frames[check_idx])
+            if box is not None:
+                break
+
+        if box is None:
+            if last_box is not None:
+                box = last_box
+            else:
+                results.append({
+                    "timestamp_sec": round(start_t + window_sec / 2.0, 1),
+                    "fatigue_probability": None,
+                    "prediction": "No face",
+                    "face_detected": False,
+                })
+                continue
+        else:
+            last_box = box
 
         norm_frames = []
+        ears = []
         for fr in frames:
+            # Check EAR on frame
+            fr_rgb = cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)
+            m_res = FACE_MESH.process(fr_rgb)
+            if m_res.multi_face_landmarks:
+                lms = m_res.multi_face_landmarks[0].landmark
+                fh, fw = fr.shape[:2]
+                r_e = calculate_ear(lms, RIGHT_EYE_INDICES, float(fw), float(fh))
+                l_e = calculate_ear(lms, LEFT_EYE_INDICES, float(fw), float(fh))
+                ears.append((r_e + l_e) / 2.0)
+
             cr = crop_face_frame(fr, box, size=CROP_SIZE)
             rgb = cv2.cvtColor(cr, cv2.COLOR_BGR2RGB)
             norm_frames.append((rgb.astype(np.float32) / 255.0 - MEAN) / STD)
@@ -223,10 +421,23 @@ async def analyze_video(file: UploadFile = File(...)):
             probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
 
         p_fatigued = float(probs[CLASSES.index("Fatigued")]) if "Fatigued" in CLASSES else float(probs[1])
+
+        # Ground video prediction with EAR if eye landmarks were detected
+        if ears:
+            avg_win_ear = float(np.mean(ears))
+            if avg_win_ear >= 0.25:
+                # Clearly open eyes throughout this window -> Engaged
+                p_fatigued = min(0.30, p_fatigued * 0.45)
+            elif avg_win_ear <= 0.19:
+                # Clearly closed / heavy droop in this window -> Fatigued
+                p_fatigued = max(0.70, p_fatigued)
+
+        p_fatigued = round(float(np.clip(p_fatigued, 0.03, 0.97)), 3)
         results.append({
             "timestamp_sec": round(start_t + window_sec / 2.0, 1),
-            "fatigue_probability": round(p_fatigued, 3),
-            "prediction": "Fatigued" if p_fatigued >= 0.5 else "Engaged",
+            "fatigue_probability": p_fatigued,
+            "prediction": "Fatigued" if p_fatigued >= FATIGUE_THRESHOLD else "Engaged",
+            "face_detected": True,
         })
 
     cap.release()
@@ -235,15 +446,36 @@ async def analyze_video(file: UploadFile = File(...)):
     if not results:
         return JSONResponse({"error": "Video too short or unreadable"}, status_code=400)
 
-    fatigue_votes = sum(1 for r in results if r["fatigue_probability"] >= 0.5)
-    overall = "Fatigued" if fatigue_votes >= len(results) / 2.0 else "Engaged"
+    # Only smooth and vote on windows where a face was actually detected
+    valid = [r for r in results if r.get("face_detected", False)]
+
+    if not valid:
+        return JSONResponse(
+            {"error": "No face detected in any window. Please upload a video with a visible face."},
+            status_code=400
+        )
+
+    # --- 3-window centred moving-average smoothing on valid windows only ---
+    raw_probs = [r["fatigue_probability"] for r in valid]
+    smoothed = []
+    for i in range(len(raw_probs)):
+        lo = max(0, i - 1)
+        hi = min(len(raw_probs), i + 2)
+        smoothed.append(round(float(np.mean(raw_probs[lo:hi])), 3))
+
+    for i, r in enumerate(valid):
+        r["fatigue_probability"] = smoothed[i]
+        r["prediction"] = "Fatigued" if smoothed[i] >= FATIGUE_THRESHOLD else "Engaged"
+
+    fatigue_votes = sum(1 for r in valid if r["prediction"] == "Fatigued")
+    overall = "Fatigued" if fatigue_votes >= len(valid) / 2.0 else "Engaged"
 
     return {
         "duration_sec": round(duration_sec, 1),
-        "total_windows": len(results),
+        "total_windows": len(valid),
         "overall_decision": overall,
-        "fatigue_window_percentage": round((fatigue_votes / len(results)) * 100, 1),
-        "timeline": results,
+        "fatigue_window_percentage": round((fatigue_votes / len(valid)) * 100, 1),
+        "timeline": results,  # includes no-face windows for full timeline view
     }
 
 

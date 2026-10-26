@@ -1,0 +1,167 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage[T1]{fontenc}
+
+\begin{document}
+
+\title{Morpheus -- Temporal Vision: A Recurrent-Convolutional\\Framework for Fatigue Estimation in Video Streams}
+
+\author{
+\IEEEauthorblockN{Mukund Bansal}
+\IEEEauthorblockA{
+Department of Computer Science and Engineering\\
+Chitkara University Institute of Engineering \& Technology\\
+Punjab, India\\
+mukund8605.beaift24@chitkara.edu.in
+}
+}
+
+\maketitle
+
+\begin{abstract}
+Detecting drowsiness from a single video frame is unreliable---half-closed eyes might just be a natural blink or a downward glance at notes.
+Fatigue reveals itself over time, through prolonged blink durations, slow head nods, and fading micro-expressions across several seconds.
+We present Morpheus, a two-stage framework that first extracts 1280-dimensional spatial features from each frame using a pretrained MobileNetV2 backbone, and then feeds 16-frame sliding windows into a stacked two-layer LSTM to capture these temporal dynamics.
+The entire pipeline is trained end-to-end on the UTA Real-Life Drowsiness Dataset using Focal Loss ($\gamma = 2.0$) to handle the heavy class imbalance between alert and drowsy clips.
+On four completely held-out participants, our model reaches 73.9\% clip-level accuracy (macro F1 of 0.733) and 84.6\% recall on the fatigue class.
+A companion web application with real-time webcam inference and audible alert generation is also provided.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Drowsiness detection, fatigue estimation, LRCN, LSTM, MobileNetV2, temporal modeling, Focal Loss, UTA-RLDD
+\end{IEEEkeywords}
+
+%---------------------------------------------------------------
+\section{Introduction}
+%---------------------------------------------------------------
+
+Driver drowsiness alone accounts for roughly 20\% of road traffic accidents worldwide, per WHO estimates \cite{who2018}. Beyond driving, fatigue monitoring matters in remote proctoring, telemedicine, and online learning---any scenario where a person's attentional state needs to be tracked passively through a webcam feed.
+
+A common pitfall in existing approaches is treating drowsiness detection as a per-frame image classification problem. But one frame with partially closed eyes says very little: the person could be mid-blink, squinting, or simply looking down. What actually matters is the \textit{temporal trajectory}---how long the eyes stay shut, whether the head drifts downward over a few seconds, and how micro-expression frequency changes across a multi-second window. This observation drove the core design of our system.
+
+We built Morpheus around a simple but effective idea: separate what happens in space from what happens in time. A MobileNetV2 backbone processes each frame independently, producing a compact feature vector. Then a stacked LSTM reads the sequence of those vectors across a 16-frame sliding window and decides whether the temporal pattern looks like engagement or fatigue. This two-stage decoupling is not new---it follows the LRCN paradigm introduced by Donahue et al.\ \cite{donahue2015}---but our contribution lies in pairing it with Focal Loss for the specific class imbalance problem in drowsiness datasets and rigorously evaluating it under a subject-independent protocol.
+
+%---------------------------------------------------------------
+\section{System Architecture}
+%---------------------------------------------------------------
+
+\subsection{Spatial Feature Extraction}
+
+Each input clip has shape $(B, T, C, H, W)$ where $B$ is batch size and $T = 16$ frames at $112 \times 112$ resolution. To avoid looping over frames in Python, we fold the temporal dimension into the batch: $\mathbf{x} \in \mathbb{R}^{B \times T \times C \times H \times W} \rightarrow \mathbf{x}' \in \mathbb{R}^{(B \cdot T) \times C \times H \times W}$. The folded tensor passes through the convolutional stages of MobileNetV2 (pretrained on ImageNet), followed by global average pooling, producing a $1280$-D feature per frame. After the CNN pass, we unfold back to $(B, T, 1280)$.
+
+\subsection{Temporal Aggregation via Stacked LSTM}
+
+The sequence of 1280-D vectors feeds into a two-layer LSTM with hidden size $h = 256$ and inter-layer dropout of $0.3$. We take the final hidden state $\mathbf{h}_T$ as input to a linear classification head with softmax output for two classes: \textit{Engaged} and \textit{Fatigued}. We also experimented with mean-pooling across all time steps as an ablation, but found $\mathbf{h}_T$ alone to give marginally better F1 scores.
+
+A projection layer (Linear $\rightarrow$ ReLU $\rightarrow$ Dropout) sits between the CNN output and the LSTM input, reducing dimensionality from 1280 to 256. This was done partly to reduce the LSTM's parameter count and partly because we found training stability improved noticeably when the LSTM received lower-dimensional inputs.
+
+\subsection{Focal Loss for Class Imbalance}
+
+In the UTA-RLDD dataset, alert clips outnumber drowsy clips depending on the fold split. Standard cross-entropy tends to converge towards always predicting the majority class. We instead minimize Focal Loss:
+\begin{equation}
+\mathcal{L}_{\text{focal}} = -\alpha_c \left(1 - p_c\right)^{\gamma} \log(p_c)
+\end{equation}
+where $p_c$ is the predicted probability for the ground-truth class, $\gamma = 2.0$ down-weights easily classified examples, and $\alpha_c$ are inverse-square-root class frequency weights. We additionally use a \texttt{WeightedRandomSampler} during training to mildly oversample the minority class, though we keep $\alpha$ sqrt-scaled to avoid double-counting the rebalancing.
+
+%---------------------------------------------------------------
+\section{Dataset and Training Protocol}
+%---------------------------------------------------------------
+
+\subsection{UTA Real-Life Drowsiness Dataset}
+
+We used the UTA-RLDD dataset \cite{ghoddoosian2019}, which contains multi-minute webcam recordings of 60 participants performing natural activities under three states: alert (label 0), low-vigilant (label 5), and drowsy (label 10). For binary classification, we mapped alert $\rightarrow$ \textit{Engaged} and drowsy $\rightarrow$ \textit{Fatigued}, discarding low-vigilant clips. Our preprocessing script automatically detects the largest frontal face using a Haar cascade, crops a square bounding box with 30\% padding, and slices each video into non-overlapping 16-frame windows at the original frame rate. Only windows where a face was detected in the majority of frames are retained.
+
+\subsection{Subject-Independent Splits}
+
+To prevent subject identity leakage---where the model memorizes a person's face instead of learning genuine fatigue cues---we split entirely by participant ID. Across Folds 1--4 (21 participants), we allocated 12 for training, 5 for validation, and held out 4 (subjects 12, 13, 32, 44) strictly for final evaluation. No frame from a held-out participant was ever seen during training or model selection.
+
+\subsection{Three-Stage Training}
+
+Our training procedure has three stages:
+
+\begin{enumerate}
+    \item \textbf{Single-batch overfit check}: We first verify gradient flow by memorizing one batch down to near-zero loss within 150 iterations. If loss does not collapse below 0.05, we know something is wrong with the data pipeline or label mapping before wasting GPU hours.
+    \item \textbf{Warmup and fine-tuning}: For the first 5 epochs, the MobileNetV2 backbone is frozen---only the projection layer, LSTM, and classification head receive gradients. At epoch 6, we unfreeze the top CNN blocks with a 10$\times$ smaller learning rate ($10^{-4}$ vs.\ $10^{-3}$) to avoid overwriting ImageNet features with noisy early gradients.
+    \item \textbf{Model selection}: We checkpoint the model whenever validation macro-F1 improves, with early stopping (patience = 7 epochs). The best checkpoint is then evaluated on the held-out test participants.
+\end{enumerate}
+
+Adam optimizer is used with weight decay of $10^{-5}$ and a StepLR scheduler decaying the learning rate by 0.5 every 8 epochs. Gradient norms are clipped at 1.0 throughout.
+
+%---------------------------------------------------------------
+\section{Experimental Results}
+%---------------------------------------------------------------
+
+Table~\ref{tab:results} summarizes the performance on the four held-out test participants. The model achieves 73.9\% clip-level accuracy versus a 52.1\% majority-class baseline, representing a gain of roughly 22 percentage points. More importantly for safety applications, fatigue recall is 84.6\%---the model catches 270 out of 319 drowsy clips.
+
+\begin{table}[htbp]
+\caption{Performance on Held-Out Test Participants}
+\label{tab:results}
+\centering
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Class} & \textbf{Prec.} & \textbf{Rec.} & \textbf{F1} & \textbf{Support} \\
+\midrule
+Engaged   & 0.788 & 0.621 & 0.695 & 293 \\
+Fatigued  & 0.709 & 0.846 & 0.771 & 319 \\
+\midrule
+\textbf{Macro Avg.} & \textbf{0.748} & \textbf{0.734} & \textbf{0.733} & 612 \\
+\bottomrule
+\multicolumn{5}{l}{\small Overall Accuracy: 73.9\% (vs.\ 52.1\% majority baseline)} \\
+\multicolumn{5}{l}{\small Video-Level Accuracy: 75.0\% (6/8 sessions correct)} \\
+\end{tabular}
+\end{table}
+
+At the video level, we average the softmax probabilities across all 16-frame windows belonging to each full recording, then take the argmax. This temporal majority voting correctly classifies 6 out of 8 complete video sessions (75.0\%).
+
+The confusion matrix reveals that most of the model's errors are alert frames misclassified as fatigued (111 out of 293 engaged clips). In a safety-critical deployment, this is the less dangerous error direction---a false alarm prompts an unnecessary break, whereas a missed drowsy event could be catastrophic. The training with Focal Loss deliberately steers the model toward this asymmetry.
+
+Best validation macro-F1 was reached at epoch 5 (0.652), and early stopping triggered at epoch 11. Training was conducted on Google Colab with a single T4 GPU; a complete run took under 40 minutes.
+
+%---------------------------------------------------------------
+\section{Web Application and Real-Time Demo}
+%---------------------------------------------------------------
+
+We built an interactive web application using FastAPI on the backend and a React + Vite frontend. The backend loads the trained checkpoint and exposes REST endpoints for real-time inference. The frontend supports two modes:
+
+\begin{itemize}
+    \item \textbf{Webcam mode}: The browser captures frames via \texttt{getUserMedia}, sends them to the backend at roughly 3--5 FPS, and receives back a rolling fatigue probability computed over the latest 16-frame buffer. An audible alert chime is synthesized using the Web Audio API when sustained fatigue is detected across multiple consecutive windows.
+    \item \textbf{Video upload mode}: Users can drag and drop an MP4 or MOV file. The backend processes the entire file, extracts face-cropped windows, runs batch inference, and returns a frame-by-frame timeline of fatigue scores along with an overall session summary.
+\end{itemize}
+
+Face detection uses OpenCV's Haar cascade classifier on downscaled frames for speed. A per-session buffer (Python \texttt{deque}) accumulates the most recent 16 normalized, cropped face frames before triggering model inference. The Vite dev server proxies \texttt{/api} routes to the FastAPI backend, making the whole stack runnable with two terminal commands.
+
+%---------------------------------------------------------------
+\section{Conclusion and Future Work}
+%---------------------------------------------------------------
+
+Morpheus demonstrates that a relatively lightweight architecture---MobileNetV2 plus a two-layer LSTM---can achieve meaningful fatigue detection accuracy when trained with careful attention to temporal windowing, class imbalance, and subject-independent evaluation. The 84.6\% fatigue recall, while not perfect, is strong enough to serve as a first-pass screen in applications like fleet driver monitoring or online exam proctoring.
+
+Several directions remain open. First, incorporating eye-aspect-ratio (EAR) features from a facial landmark detector as an auxiliary input channel could improve robustness. Second, replacing the LSTM with a Transformer-based temporal encoder may yield better long-range modeling, at the cost of higher compute. Third, collecting and training on a more diverse dataset with varying lighting, camera angles, and ethnicities would be necessary before any real-world deployment. Finally, quantizing and exporting the model to ONNX or TFLite would enable on-device inference on smartphones without a backend server.
+
+\begin{thebibliography}{9}
+
+\bibitem{who2018}
+World Health Organization, ``Global status report on road safety 2018,'' Geneva, 2018. [Online]. Available: \url{https://www.who.int/publications/i/item/9789241565684}
+
+\bibitem{donahue2015}
+J.~Donahue, L.~A.~Hendricks, S.~Guadarrama, M.~Rohrbach, S.~Venugopalan, T.~Darrell, and K.~Saenko, ``Long-term recurrent convolutional networks for visual recognition and description,'' in \textit{Proc.\ IEEE Conf.\ Computer Vision and Pattern Recognition (CVPR)}, 2015, pp.~2625--2634.
+
+\bibitem{ghoddoosian2019}
+R.~Ghoddoosian, M.~Galib, and V.~Athitsos, ``A realistic dataset and baseline temporal model for early drowsiness detection,'' in \textit{Proc.\ IEEE Conf.\ Computer Vision and Pattern Recognition Workshops (CVPRW)}, 2019, pp.~178--187.
+
+\bibitem{lin2017focal}
+T.-Y.~Lin, P.~Goyal, R.~Girshick, K.~He, and P.~Doll\'{a}r, ``Focal loss for dense object detection,'' in \textit{Proc.\ IEEE Int.\ Conf.\ Computer Vision (ICCV)}, 2017, pp.~2980--2988.
+
+\bibitem{mobilenetv2}
+M.~Sandler, A.~Howard, M.~Zhu, A.~Zhmoginov, and L.-C.~Chen, ``MobileNetV2: Inverted residuals and linear bottlenecks,'' in \textit{Proc.\ IEEE Conf.\ Computer Vision and Pattern Recognition (CVPR)}, 2018, pp.~4510--4520.
+
+\end{thebibliography}
+
+\end{document}

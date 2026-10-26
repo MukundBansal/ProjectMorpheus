@@ -51,6 +51,7 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
   const lastAlertTime = useRef(0)
   const prevTimeRef = useRef(performance.now())
   const sessionId = useRef("session_" + Math.random().toString(36).substring(2, 9))
+  const isProcessingRef = useRef(false)
 
   // Synthesize warning alarm using Web Audio API
   const triggerAudioAlarm = () => {
@@ -100,8 +101,8 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
         overlayRef.current.height = videoRef.current.videoHeight || 480
       }
 
-      // Sample every 320ms (~3 fps) into 16-frame window
-      timerRef.current = window.setInterval(captureAndInferFrame, 320)
+      // Sample every 200ms (~5 fps) into sliding window for fast response
+      timerRef.current = window.setInterval(captureAndInferFrame, 200)
     } catch (err: unknown) {
       console.error("Failed to access camera", err)
       alert("Unable to open camera: " + (err instanceof Error ? err.message : String(err)) + "\n\nTip: You can also use the 'Video File Analysis' tab to upload pre-recorded clips!")
@@ -127,6 +128,28 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
     }
   }
 
+  // Switch tabs — defined here (after stopCamera) to avoid forward reference
+  const switchTab = (tab: "webcam" | "upload") => {
+    setActiveTab(tab)
+    if (tab === "upload") {
+      stopCamera()
+      setPrediction("Standby")
+      setStatusSub("Upload a video file to begin analysis.")
+      setEngagedProb(0)
+      setFatiguedProb(0)
+      setIsFatigued(false)
+      setBufferLen(0)
+    } else {
+      setUploadResult(null)
+      setPrediction("Standby")
+      setStatusSub("Camera is inactive. Click 'Start Camera' to begin.")
+      setEngagedProb(0)
+      setFatiguedProb(0)
+      setIsFatigued(false)
+      setBufferLen(0)
+    }
+  }
+
   const resetBuffer = async () => {
     try {
       await fetch("/api/reset_session", {
@@ -148,6 +171,8 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
   const captureAndInferFrame = async () => {
     const video = videoRef.current
     if (!video || !video.videoWidth) return
+    if (isProcessingRef.current) return
+    isProcessingRef.current = true
 
     // Calculate real-time FPS
     const now = performance.now()
@@ -161,7 +186,10 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
     offCanvas.width = 320
     offCanvas.height = 240
     const offCtx = offCanvas.getContext("2d")
-    if (!offCtx) return
+    if (!offCtx) {
+      isProcessingRef.current = false
+      return
+    }
     offCtx.drawImage(video, 0, 0, 320, 240)
     const b64 = offCanvas.toDataURL("image/jpeg", 0.7)
 
@@ -230,6 +258,8 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
       }
     } catch (e) {
       console.error("Frame inference error", e)
+    } finally {
+      isProcessingRef.current = false
     }
   }
 
@@ -254,6 +284,20 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
         alert("Upload error: " + data.error)
       } else {
         setUploadResult(data)
+        // Sync the right-side panel to the overall video analysis result
+        const isVideoFatigued = data.overall_decision === "Fatigued"
+        const pFat = data.fatigue_window_percentage
+        const pEng = 100 - pFat
+        setIsFatigued(isVideoFatigued)
+        setPrediction(data.overall_decision)
+        setEngagedProb(pEng)
+        setFatiguedProb(pFat)
+        setBufferLen(16)
+        setStatusSub(
+          isVideoFatigued
+            ? `Fatigue detected in ${pFat.toFixed(1)}% of sampled windows across this session.`
+            : `Subject appears alert across ${pEng.toFixed(1)}% of sampled windows.`
+        )
       }
     } catch (err: unknown) {
       console.error(err)
@@ -300,7 +344,7 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
         {/* Tab Controls */}
         <div className="flex justify-center gap-3 mt-8">
           <button
-            onClick={() => setActiveTab("webcam")}
+            onClick={() => switchTab("webcam")}
             className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
               activeTab === "webcam"
                 ? "bg-indigo-600 text-white shadow-lg shadow-indigo-600/30 border border-indigo-400/40"
@@ -313,7 +357,7 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
             Live Webcam Feed
           </button>
           <button
-            onClick={() => setActiveTab("upload")}
+            onClick={() => switchTab("upload")}
             className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
               activeTab === "upload"
                 ? "bg-indigo-600 text-white shadow-lg shadow-indigo-600/30 border border-indigo-400/40"
@@ -489,28 +533,42 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
                   </div>
 
                   <div className="max-h-60 overflow-y-auto space-y-2 pr-1 text-xs">
-                    {uploadResult.timeline.map((win, idx) => (
-                      <div
-                        key={idx}
-                        className="flex justify-between items-center p-2.5 rounded-lg bg-white/[0.03] border border-white/5 font-mono"
-                      >
-                        <span className="text-slate-300">
-                          Window #{idx + 1} (T = {win.timestamp_sec}s)
-                        </span>
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={
-                              win.prediction === "Fatigued" ? "text-red-400 font-bold" : "text-emerald-400 font-bold"
-                            }
-                          >
-                            {win.prediction}
+                    {uploadResult.timeline.map((win, idx) => {
+                      const noFace = win.prediction === "No face"
+                      const isFat = win.prediction === "Fatigued"
+                      return (
+                        <div
+                          key={idx}
+                          className={`flex justify-between items-center p-2.5 rounded-lg border font-mono ${
+                            noFace
+                              ? "bg-white/[0.01] border-white/5 opacity-50"
+                              : "bg-white/[0.03] border-white/5"
+                          }`}
+                        >
+                          <span className={noFace ? "text-slate-500" : "text-slate-300"}>
+                            Window #{idx + 1} (T = {win.timestamp_sec}s)
                           </span>
-                          <span className="text-slate-500">
-                            ({(win.fatigue_probability * 100).toFixed(1)}%)
-                          </span>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={
+                                noFace
+                                  ? "text-slate-500 font-medium"
+                                  : isFat
+                                  ? "text-red-400 font-bold"
+                                  : "text-emerald-400 font-bold"
+                              }
+                            >
+                              {noFace ? "— No face" : win.prediction}
+                            </span>
+                            {!noFace && (
+                              <span className="text-slate-500">
+                                ({(win.fatigue_probability! * 100).toFixed(1)}%)
+                              </span>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      )
+                    })}
                   </div>
                 </div>
               )}
@@ -595,32 +653,66 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
             </div>
           </div>
 
-          {/* Temporal Buffer Sequence Visualizer */}
+          {/* Temporal Buffer / Window Count Visualizer */}
           <div className={`${cardBg} rounded-2xl p-5`}>
             <div className="flex justify-between items-center mb-3">
               <span className={`text-xs font-bold uppercase tracking-wider ${textMuted} flex items-center gap-1.5`}>
                 <Layers className="w-3.5 h-3.5 text-indigo-400" />
-                Temporal Window Queue (T = 16)
+                {activeTab === "upload" ? "Analysis Windows" : "Temporal Window Queue (T = 16)"}
               </span>
-              <span className="font-mono text-xs text-indigo-400 font-semibold">{bufferLen} / 16 Frames</span>
+              {activeTab === "upload" && uploadResult ? (
+                <span className="font-mono text-xs text-indigo-400 font-semibold">{uploadResult.total_windows} Windows Analysed</span>
+              ) : (
+                <span className="font-mono text-xs text-indigo-400 font-semibold">{bufferLen} / 16 Frames</span>
+              )}
             </div>
 
-            <div className="grid grid-cols-8 sm:grid-cols-16 gap-1.5 py-1">
-              {Array.from({ length: 16 }).map((_, i) => (
-                <div
-                  key={i}
-                  className={`h-4 rounded transition-all duration-200 ${
-                    i < bufferLen
-                      ? "bg-indigo-500 shadow-[0_0_8px_rgba(99,102,241,0.6)]"
-                      : isLight
-                      ? "bg-slate-200"
-                      : "bg-white/5"
-                  }`}
-                />
-              ))}
-            </div>
+            {activeTab === "upload" && uploadResult ? (
+              <div className="grid grid-cols-8 sm:grid-cols-16 gap-1.5 py-1">
+                {Array.from({ length: 16 }).map((_, i) => {
+                  const winIdx = Math.floor(i * uploadResult.timeline.length / 16)
+                  const win = uploadResult.timeline[Math.min(winIdx, uploadResult.timeline.length - 1)]
+                  const noFace = win?.prediction === "No face"
+                  const fat = win?.prediction === "Fatigued"
+                  return (
+                    <div
+                      key={i}
+                      title={
+                        noFace
+                          ? `T=${win.timestamp_sec}s: No face detected`
+                          : win ? `T=${win.timestamp_sec}s: ${win.prediction} (${((win.fatigue_probability ?? 0)*100).toFixed(1)}%)` : ""
+                      }
+                      className={`h-4 rounded transition-all duration-200 ${
+                        noFace
+                          ? "bg-slate-600/40 border border-slate-600/30"
+                          : fat
+                          ? "bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]"
+                          : "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.4)]"
+                      }`}
+                    />
+                  )
+                })}
+              </div>
+            ) : (
+              <div className="grid grid-cols-8 sm:grid-cols-16 gap-1.5 py-1">
+                {Array.from({ length: 16 }).map((_, i) => (
+                  <div
+                    key={i}
+                    className={`h-4 rounded transition-all duration-200 ${
+                      i < bufferLen
+                        ? "bg-indigo-500 shadow-[0_0_8px_rgba(99,102,241,0.6)]"
+                        : isLight
+                        ? "bg-slate-200"
+                        : "bg-white/5"
+                    }`}
+                  />
+                ))}
+              </div>
+            )}
             <p className={`text-[11px] ${textMuted} mt-2`}>
-              The model ingests 16 consecutive face-cropped representations into a 2-layer LSTM to detect temporal drift patterns.
+              {activeTab === "upload"
+                ? "Red = Fatigued window · Green = Engaged window. Hover for per-window timestamp and score."
+                : "The model ingests 16 consecutive face-cropped representations into a 2-layer LSTM to detect temporal drift patterns."}
             </p>
           </div>
 
