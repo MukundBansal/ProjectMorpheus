@@ -191,20 +191,27 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
     }
     prevTimeRef.current = now
 
+    const vw = video.videoWidth || 320
+    const vh = video.videoHeight || 240
+    const camScale = Math.min(1, 260 / Math.max(vw, vh))
+    const cw = Math.max(120, Math.round(vw * camScale))
+    const ch = Math.max(90, Math.round(vh * camScale))
+
     if (!offCanvasRef.current) {
-      const c = document.createElement("canvas")
-      c.width = 240
-      c.height = 180
-      offCanvasRef.current = c
+      offCanvasRef.current = document.createElement("canvas")
     }
     const offCanvas = offCanvasRef.current
+    if (offCanvas.width !== cw || offCanvas.height !== ch) {
+      offCanvas.width = cw
+      offCanvas.height = ch
+    }
     const offCtx = offCanvas.getContext("2d")
     if (!offCtx) {
       isProcessingRef.current = false
       return
     }
-    offCtx.drawImage(video, 0, 0, 240, 180)
-    const b64 = offCanvas.toDataURL("image/jpeg", 0.6)
+    offCtx.drawImage(video, 0, 0, cw, ch)
+    const b64 = offCanvas.toDataURL("image/jpeg", 0.65)
 
     try {
       const res = await fetch(`${API_BASE}/api/process_frame`, {
@@ -226,10 +233,10 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
           ctx.clearRect(0, 0, canvas.width, canvas.height)
           if (data.face_box) {
             const [fx, fy, fw, fh] = data.face_box
-            const scaleX = canvas.width / 240
-            const scaleY = canvas.height / 180
+            const scaleX = canvas.width / cw
+            const scaleY = canvas.height / ch
             // video is mirrored via CSS scaleX(-1), mirror coordinates on canvas
-            const drawX = (240 - (fx + fw)) * scaleX
+            const drawX = (cw - (fx + fw)) * scaleX
             const drawY = fy * scaleY
             const drawW = fw * scaleX
             const drawH = fh * scaleY
@@ -276,9 +283,12 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
     }
   }
 
-  const extractVideoFramesInBrowser = async (
+  const extractVideoWindowsInBrowser = async (
     file: File
-  ): Promise<{ durationSec: number; frames: Array<{ timestampSec: number; imageBase64: string }> }> => {
+  ): Promise<{
+    durationSec: number
+    windows: Array<{ timestampSec: number; frames: string[] }>
+  }> => {
     const objectUrl = URL.createObjectURL(file)
     const video = document.createElement("video")
     video.muted = true
@@ -304,34 +314,52 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
         throw new Error("Video has invalid duration")
       }
 
-      const numSamples = Math.min(20, Math.max(8, Math.round(duration * 2)))
+      // Preserve exact video aspect ratio (never squash portrait/widescreen faces)
+      const vw = video.videoWidth || 320
+      const vh = video.videoHeight || 240
+      const scale = Math.min(1, 320 / Math.max(vw, vh))
+      const cw = Math.max(120, Math.round(vw * scale))
+      const ch = Math.max(90, Math.round(vh * scale))
+
       const canvas = document.createElement("canvas")
-      canvas.width = 240
-      canvas.height = 180
+      canvas.width = cw
+      canvas.height = ch
       const ctx = canvas.getContext("2d")
       if (!ctx) throw new Error("Canvas context unavailable")
 
-      const frames: Array<{ timestampSec: number; imageBase64: string }> = []
-      const safeEnd = Math.max(0.05, duration - 0.05)
+      // Sample real consecutive temporal windows (0.5s apart) evenly across the video
+      const windowSpan = Math.min(3.0, Math.max(0.8, duration * 0.8))
+      const framesPerWindow = 5
+      const numWindows = duration <= 5 ? 1 : Math.min(6, Math.max(2, Math.floor(duration / 8) + 1))
+      const safeMaxStart = Math.max(0.05, duration - windowSpan - 0.05)
 
-      for (let i = 0; i < numSamples; i++) {
-        const t = numSamples === 1 ? 0 : (i / (numSamples - 1)) * safeEnd
-        await new Promise<void>((resolve) => {
-          const seekTimer = window.setTimeout(resolve, 2500)
-          video.onseeked = () => {
-            window.clearTimeout(seekTimer)
-            resolve()
-          }
-          video.currentTime = t
-        })
-        ctx.drawImage(video, 0, 0, 240, 180)
-        frames.push({
-          timestampSec: Math.round(t * 10) / 10,
-          imageBase64: canvas.toDataURL("image/jpeg", 0.6),
+      const windows: Array<{ timestampSec: number; frames: string[] }> = []
+      for (let w = 0; w < numWindows; w++) {
+        const startT = numWindows === 1 ? 0.05 : (w / (numWindows - 1)) * safeMaxStart
+        const winFrames: string[] = []
+        for (let f = 0; f < framesPerWindow; f++) {
+          const t = Math.min(
+            duration - 0.05,
+            startT + (f / Math.max(framesPerWindow - 1, 1)) * windowSpan
+          )
+          await new Promise<void>((resolve) => {
+            const seekTimer = window.setTimeout(resolve, 2500)
+            video.onseeked = () => {
+              window.clearTimeout(seekTimer)
+              resolve()
+            }
+            video.currentTime = t
+          })
+          ctx.drawImage(video, 0, 0, cw, ch)
+          winFrames.push(canvas.toDataURL("image/jpeg", 0.65))
+        }
+        windows.push({
+          timestampSec: Math.round((startT + windowSpan / 2) * 10) / 10,
+          frames: winFrames,
         })
       }
 
-      return { durationSec: Math.round(duration * 10) / 10, frames }
+      return { durationSec: Math.round(duration * 10) / 10, windows }
     } finally {
       video.removeAttribute("src")
       video.load()
@@ -339,7 +367,7 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
     }
   }
 
-  // Handle Video File Upload (decodes frames in browser to avoid backend OOM/timeouts)
+  // Handle Video File Upload (decodes temporal windows in browser to avoid backend OOM/timeouts)
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
@@ -350,7 +378,6 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
     setBufferLen(0)
 
     try {
-      // Wake up remote Render backend first on a lightweight GET
       if (API_BASE) {
         setStatusSub("Connecting to inference backend (cold starts can take ~45s)...")
         await fetch(`${API_BASE}/health`).catch(() => {})
@@ -366,9 +393,10 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
       } | null = null
 
       try {
-        setStatusSub("Sampling video frames locally...")
-        const { durationSec, frames } = await extractVideoFramesInBrowser(file)
-        const vidSession = "vid_" + Math.random().toString(36).substring(2, 10)
+        setStatusSub("Sampling temporal windows locally...")
+        const { durationSec, windows } = await extractVideoWindowsInBrowser(file)
+        const totalFrames = windows.reduce((sum, w) => sum + w.frames.length, 0)
+        let doneFrames = 0
 
         const rawTimeline: Array<{
           timestamp_sec: number
@@ -377,60 +405,66 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
           has_face: boolean
         }> = []
 
-        try {
-          for (let i = 0; i < frames.length; i++) {
-            setStatusSub(`Analyzing frame ${i + 1} / ${frames.length}...`)
-            setUploadProgress(Math.round(((i + 1) / frames.length) * 100))
-            setBufferLen(Math.min(16, i + 1))
+        for (let wIdx = 0; wIdx < windows.length; wIdx++) {
+          const win = windows[wIdx]
+          const winSession = `vid_${wIdx}_` + Math.random().toString(36).substring(2, 8)
+          const readyProbs: number[] = []
+          let winHasFace = false
 
-            const res = await fetch(`${API_BASE}/api/process_frame`, {
+          try {
+            for (let fIdx = 0; fIdx < win.frames.length; fIdx++) {
+              doneFrames += 1
+              setStatusSub(`Analyzing window ${wIdx + 1}/${windows.length} (frame ${doneFrames}/${totalFrames})...`)
+              setUploadProgress(Math.round((doneFrames / totalFrames) * 100))
+              setBufferLen(Math.min(16, Math.round((doneFrames / totalFrames) * 16)))
+
+              const res = await fetch(`${API_BASE}/api/process_frame`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  session_id: winSession,
+                  image_base64: win.frames[fIdx],
+                }),
+              })
+              if (!res.ok) {
+                throw new Error(`Backend returned HTTP ${res.status}`)
+              }
+              const frameRes = await res.json()
+              if (frameRes.face_box) winHasFace = true
+              if (frameRes.status === "ready") {
+                readyProbs.push(Number(frameRes.probabilities?.Fatigued ?? 0.5))
+              }
+            }
+          } finally {
+            fetch(`${API_BASE}/api/reset_session`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                session_id: vidSession,
-                image_base64: frames[i].imageBase64,
-              }),
-            })
-            if (!res.ok) {
-              throw new Error(`Backend returned HTTP ${res.status}`)
-            }
-            const frameRes = await res.json()
-            if (frameRes.status === "ready") {
-              const pFat = Number(frameRes.probabilities?.Fatigued ?? 0.5)
-              rawTimeline.push({
-                timestamp_sec: frames[i].timestampSec,
-                fatigue_probability: pFat,
-                prediction: frameRes.prediction,
-                has_face: Boolean(frameRes.face_box),
-              })
-            }
+              body: JSON.stringify({ session_id: winSession }),
+            }).catch(() => {})
           }
-        } finally {
-          fetch(`${API_BASE}/api/reset_session`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ session_id: vidSession }),
-          }).catch(() => {})
+
+          if (readyProbs.length > 0) {
+            const avgProb = readyProbs.reduce((a, b) => a + b, 0) / readyProbs.length
+            const rounded = Math.round(avgProb * 1000) / 1000
+            rawTimeline.push({
+              timestamp_sec: win.timestampSec,
+              fatigue_probability: rounded,
+              prediction: rounded >= 0.5 ? "Fatigued" : "Engaged",
+              has_face: winHasFace,
+            })
+          }
         }
 
         const anyFace = rawTimeline.some((r) => r.has_face)
         if (!rawTimeline.length || !anyFace) {
-          throw new Error("No face detected in any sampled frame. Please upload a video with a visible face.")
+          throw new Error("No face detected in any sampled window. Please upload a video with a visible face.")
         }
 
-        // 3-point moving average smoothing across sampled timeline
-        const timeline = rawTimeline.map((item, idx) => {
-          const lo = Math.max(0, idx - 1)
-          const hi = Math.min(rawTimeline.length, idx + 2)
-          const slice = rawTimeline.slice(lo, hi)
-          const avgProb = slice.reduce((acc, s) => acc + s.fatigue_probability, 0) / slice.length
-          const rounded = Math.round(avgProb * 1000) / 1000
-          return {
-            timestamp_sec: item.timestamp_sec,
-            fatigue_probability: rounded,
-            prediction: rounded >= 0.5 ? "Fatigued" : "Engaged",
-          }
-        })
+        const timeline = rawTimeline.map((item) => ({
+          timestamp_sec: item.timestamp_sec,
+          fatigue_probability: item.fatigue_probability,
+          prediction: item.prediction,
+        }))
 
         const fatigueVotes = timeline.filter((t) => t.prediction === "Fatigued").length
         const fatiguePct = Math.round((fatigueVotes / timeline.length) * 1000) / 10
@@ -443,7 +477,6 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
         }
       } catch (browserErr: unknown) {
         const msg = browserErr instanceof Error ? browserErr.message : String(browserErr)
-        // Only fall back to server-side upload if the browser couldn't decode the video codec
         if (!msg.includes("decode") && !msg.includes("timed out") && !msg.includes("invalid duration")) {
           throw browserErr
         }

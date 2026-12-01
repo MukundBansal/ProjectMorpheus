@@ -240,17 +240,17 @@ async def process_frame(req: FrameRequest):
             avg_ear = (r_ear + l_ear) / 2.0
             mar = calculate_mar(lms, MOUTH_INDICES, float(w), float(h))
 
-            # Calibrate open-eye baseline from the user's own session (handles glasses & camera angle)
-            if avg_ear >= 0.145:
+            # Only update open-eye baseline from genuinely open eyes (>= 0.215) so drowsy videos don't calibrate as alert
+            if avg_ear >= 0.215:
                 session_ear_history[sid].append(avg_ear)
             if session_ear_history[sid]:
-                alert_ref = float(np.clip(np.percentile(list(session_ear_history[sid]), 85), 0.18, 0.34))
+                alert_ref = float(np.clip(np.percentile(list(session_ear_history[sid]), 85), 0.23, 0.34))
             else:
-                alert_ref = session_alert_ear.get(sid, 0.22)
+                alert_ref = session_alert_ear.get(sid, 0.24)
             session_alert_ear[sid] = alert_ref
 
-            open_th = alert_ref * 0.80
-            closed_th = max(0.135, alert_ref * 0.65)
+            open_th = alert_ref * 0.85
+            closed_th = max(0.155, alert_ref * 0.67)
 
             if avg_ear >= open_th:
                 frame_fatigue = 0.05
@@ -258,7 +258,7 @@ async def process_frame(req: FrameRequest):
                 frame_fatigue = 0.95
             else:
                 ratio = (open_th - avg_ear) / max(open_th - closed_th, 1e-5)
-                frame_fatigue = float(np.clip(0.05 + ratio * 0.65, 0.05, 0.70))
+                frame_fatigue = float(np.clip(0.05 + ratio * 0.70, 0.05, 0.75))
 
             # Yawn detection
             if mar > 0.60:
@@ -324,13 +324,11 @@ async def process_frame(req: FrameRequest):
     p_dict = {c: float(probs[i]) for i, c in enumerate(CLASSES)}
     model_p_fat = p_dict.get("Fatigued", float(probs[-1]))
 
-    # 4. Calibrated Multi-Signal Blend:
-    if smooth_ear_fatigue >= 0.55:
-        p_fat = max(0.65, 0.75 * smooth_ear_fatigue + 0.25 * model_p_fat)
-    elif smooth_ear_fatigue <= 0.22:
-        p_fat = min(0.38, 0.45 * smooth_ear_fatigue + 0.35 * model_p_fat)
+    # 4. Calibrated Multi-Signal Blend (never hard-cap below 0.50 when MorpheusLRCN predicts Fatigued):
+    if smooth_ear_fatigue >= 0.50:
+        p_fat = max(0.65, 0.70 * smooth_ear_fatigue + 0.30 * model_p_fat)
     else:
-        p_fat = 0.60 * smooth_ear_fatigue + 0.40 * model_p_fat
+        p_fat = 0.45 * smooth_ear_fatigue + 0.55 * model_p_fat
 
     p_fat = float(np.clip(p_fat, 0.03, 0.97))
     is_fatigued = p_fat >= FATIGUE_THRESHOLD
