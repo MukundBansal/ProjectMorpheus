@@ -10,17 +10,24 @@ import tempfile
 import time
 from typing import Dict, List, Optional
 
-# Enable pure-python protobuf implementation to avoid protobuf 5+/6+/7+ C++ descriptor mismatches
-os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
-import google.protobuf.message_factory
-if not hasattr(google.protobuf.message_factory.MessageFactory, "GetPrototype"):
-    google.protobuf.message_factory.MessageFactory.GetPrototype = lambda self, descriptor: google.protobuf.message_factory.GetMessageClass(descriptor)
-import google.protobuf.symbol_database
-if not hasattr(google.protobuf.symbol_database.SymbolDatabase, "GetPrototype"):
-    google.protobuf.symbol_database.SymbolDatabase.GetPrototype = lambda self, descriptor: google.protobuf.message_factory.GetMessageClass(descriptor)
-import google.protobuf.descriptor
-if not hasattr(google.protobuf.descriptor.FieldDescriptor, "label"):
-    google.protobuf.descriptor.FieldDescriptor.label = property(lambda self: self._label)
+# Enable pure-python protobuf shim only for protobuf 5+ (protobuf 3/4 work natively)
+try:
+    import importlib.metadata
+    _pb_major = int(importlib.metadata.version("protobuf").split(".")[0])
+except Exception:
+    _pb_major = 0
+
+if _pb_major >= 5:
+    os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
+    import google.protobuf.message_factory
+    if not hasattr(google.protobuf.message_factory.MessageFactory, "GetPrototype"):
+        google.protobuf.message_factory.MessageFactory.GetPrototype = lambda self, descriptor: google.protobuf.message_factory.GetMessageClass(descriptor)
+    import google.protobuf.symbol_database
+    if not hasattr(google.protobuf.symbol_database.SymbolDatabase, "GetPrototype"):
+        google.protobuf.symbol_database.SymbolDatabase.GetPrototype = lambda self, descriptor: google.protobuf.message_factory.GetMessageClass(descriptor)
+    import google.protobuf.descriptor
+    if not hasattr(google.protobuf.descriptor.FieldDescriptor, "label"):
+        google.protobuf.descriptor.FieldDescriptor.label = property(lambda self: self._label)
 
 import cv2
 from fastapi import FastAPI, File, UploadFile, Request
