@@ -479,6 +479,11 @@ async def analyze_video(file: UploadFile = File(...)):
     }
 
 
+@app.get("/health")
+async def health():
+    return {"status": "ok", "device": str(DEVICE), "classes": CLASSES}
+
+
 @app.get("/Morpheus_Paper.pdf")
 async def get_paper():
     p = Path("Morpheus_Paper.pdf")
@@ -1445,4 +1450,6 @@ HTML_CONTENT = """<!DOCTYPE html>
 """
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8080)
+    port = int(os.environ.get("PORT", 8080))
+    host = os.environ.get("HOST", "0.0.0.0")
+    uvicorn.run(app, host=host, port=port)

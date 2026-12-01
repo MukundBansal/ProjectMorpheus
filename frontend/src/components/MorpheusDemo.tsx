@@ -20,6 +20,8 @@ export interface MorpheusDemoProps {
   theme?: "light" | "dark"
 }
 
+const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "")
+
 export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
   const isLight = theme === "light"
   const [activeTab, setActiveTab] = useState<"webcam" | "upload">("webcam")
@@ -152,7 +154,7 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
 
   const resetBuffer = async () => {
     try {
-      await fetch("/api/reset_session", {
+      await fetch(`${API_BASE}/api/reset_session`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionId.current }),
@@ -194,7 +196,7 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
     const b64 = offCanvas.toDataURL("image/jpeg", 0.7)
 
     try {
-      const res = await fetch("/api/process_frame", {
+      const res = await fetch(`${API_BASE}/api/process_frame`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionId.current, image_base64: b64 }),
@@ -275,7 +277,7 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
     formData.append("file", file)
 
     try {
-      const res = await fetch("/api/analyze_video", {
+      const res = await fetch(`${API_BASE}/api/analyze_video`, {
         method: "POST",
         body: formData,
       })

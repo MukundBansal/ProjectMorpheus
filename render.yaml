@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: morpheus-backend
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: MPLCONFIGDIR
+        value: /tmp/matplotlib
