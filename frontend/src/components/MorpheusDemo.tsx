@@ -37,6 +37,7 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
 
   // Upload state
   const [uploading, setUploading] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState(0)
   const [uploadResult, setUploadResult] = useState<{
     duration_sec: number
     total_windows: number
@@ -275,58 +276,220 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
     }
   }
 
-  // Handle Video File Upload
+  const extractVideoFramesInBrowser = async (
+    file: File
+  ): Promise<{ durationSec: number; frames: Array<{ timestampSec: number; imageBase64: string }> }> => {
+    const objectUrl = URL.createObjectURL(file)
+    const video = document.createElement("video")
+    video.muted = true
+    video.playsInline = true
+    video.preload = "auto"
+    video.src = objectUrl
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = window.setTimeout(() => reject(new Error("Video metadata load timed out")), 8000)
+        video.onloadedmetadata = () => {
+          window.clearTimeout(timer)
+          resolve()
+        }
+        video.onerror = () => {
+          window.clearTimeout(timer)
+          reject(new Error("Browser cannot decode this video format"))
+        }
+      })
+
+      const duration = video.duration
+      if (!Number.isFinite(duration) || duration <= 0.1) {
+        throw new Error("Video has invalid duration")
+      }
+
+      const numSamples = Math.min(20, Math.max(8, Math.round(duration * 2)))
+      const canvas = document.createElement("canvas")
+      canvas.width = 240
+      canvas.height = 180
+      const ctx = canvas.getContext("2d")
+      if (!ctx) throw new Error("Canvas context unavailable")
+
+      const frames: Array<{ timestampSec: number; imageBase64: string }> = []
+      const safeEnd = Math.max(0.05, duration - 0.05)
+
+      for (let i = 0; i < numSamples; i++) {
+        const t = numSamples === 1 ? 0 : (i / (numSamples - 1)) * safeEnd
+        await new Promise<void>((resolve) => {
+          const seekTimer = window.setTimeout(resolve, 2500)
+          video.onseeked = () => {
+            window.clearTimeout(seekTimer)
+            resolve()
+          }
+          video.currentTime = t
+        })
+        ctx.drawImage(video, 0, 0, 240, 180)
+        frames.push({
+          timestampSec: Math.round(t * 10) / 10,
+          imageBase64: canvas.toDataURL("image/jpeg", 0.6),
+        })
+      }
+
+      return { durationSec: Math.round(duration * 10) / 10, frames }
+    } finally {
+      video.removeAttribute("src")
+      video.load()
+      URL.revokeObjectURL(objectUrl)
+    }
+  }
+
+  // Handle Video File Upload (decodes frames in browser to avoid backend OOM/timeouts)
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
 
     setUploading(true)
+    setUploadProgress(5)
     setUploadResult(null)
-
-    const formData = new FormData()
-    formData.append("file", file)
+    setBufferLen(0)
 
     try {
-      // Wake up remote Render backend first on a lightweight GET before sending the video file
+      // Wake up remote Render backend first on a lightweight GET
       if (API_BASE) {
         setStatusSub("Connecting to inference backend (cold starts can take ~45s)...")
         await fetch(`${API_BASE}/health`).catch(() => {})
       }
 
-      const res = await fetch(`${API_BASE}/api/analyze_video`, {
-        method: "POST",
-        body: formData,
-      })
-      const contentType = res.headers.get("content-type") || ""
-      if (!contentType.includes("application/json")) {
-        const text = await res.text()
-        throw new Error(`Server returned ${res.status}: ${text.slice(0, 140)}`)
+      let data: {
+        duration_sec: number
+        total_windows: number
+        overall_decision: string
+        fatigue_window_percentage: number
+        timeline: Array<{ timestamp_sec: number; fatigue_probability: number; prediction: string }>
+        error?: string
+      } | null = null
+
+      try {
+        setStatusSub("Sampling video frames locally...")
+        const { durationSec, frames } = await extractVideoFramesInBrowser(file)
+        const vidSession = "vid_" + Math.random().toString(36).substring(2, 10)
+
+        const rawTimeline: Array<{
+          timestamp_sec: number
+          fatigue_probability: number
+          prediction: string
+          has_face: boolean
+        }> = []
+
+        try {
+          for (let i = 0; i < frames.length; i++) {
+            setStatusSub(`Analyzing frame ${i + 1} / ${frames.length}...`)
+            setUploadProgress(Math.round(((i + 1) / frames.length) * 100))
+            setBufferLen(Math.min(16, i + 1))
+
+            const res = await fetch(`${API_BASE}/api/process_frame`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                session_id: vidSession,
+                image_base64: frames[i].imageBase64,
+              }),
+            })
+            if (!res.ok) {
+              throw new Error(`Backend returned HTTP ${res.status}`)
+            }
+            const frameRes = await res.json()
+            if (frameRes.status === "ready") {
+              const pFat = Number(frameRes.probabilities?.Fatigued ?? 0.5)
+              rawTimeline.push({
+                timestamp_sec: frames[i].timestampSec,
+                fatigue_probability: pFat,
+                prediction: frameRes.prediction,
+                has_face: Boolean(frameRes.face_box),
+              })
+            }
+          }
+        } finally {
+          fetch(`${API_BASE}/api/reset_session`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ session_id: vidSession }),
+          }).catch(() => {})
+        }
+
+        const anyFace = rawTimeline.some((r) => r.has_face)
+        if (!rawTimeline.length || !anyFace) {
+          throw new Error("No face detected in any sampled frame. Please upload a video with a visible face.")
+        }
+
+        // 3-point moving average smoothing across sampled timeline
+        const timeline = rawTimeline.map((item, idx) => {
+          const lo = Math.max(0, idx - 1)
+          const hi = Math.min(rawTimeline.length, idx + 2)
+          const slice = rawTimeline.slice(lo, hi)
+          const avgProb = slice.reduce((acc, s) => acc + s.fatigue_probability, 0) / slice.length
+          const rounded = Math.round(avgProb * 1000) / 1000
+          return {
+            timestamp_sec: item.timestamp_sec,
+            fatigue_probability: rounded,
+            prediction: rounded >= 0.5 ? "Fatigued" : "Engaged",
+          }
+        })
+
+        const fatigueVotes = timeline.filter((t) => t.prediction === "Fatigued").length
+        const fatiguePct = Math.round((fatigueVotes / timeline.length) * 1000) / 10
+        data = {
+          duration_sec: durationSec,
+          total_windows: timeline.length,
+          overall_decision: fatigueVotes >= timeline.length / 2 ? "Fatigued" : "Engaged",
+          fatigue_window_percentage: fatiguePct,
+          timeline,
+        }
+      } catch (browserErr: unknown) {
+        const msg = browserErr instanceof Error ? browserErr.message : String(browserErr)
+        // Only fall back to server-side upload if the browser couldn't decode the video codec
+        if (!msg.includes("decode") && !msg.includes("timed out") && !msg.includes("invalid duration")) {
+          throw browserErr
+        }
+
+        setStatusSub("Uploading video for server-side decoding...")
+        const formData = new FormData()
+        formData.append("file", file)
+        const res = await fetch(`${API_BASE}/api/analyze_video`, {
+          method: "POST",
+          body: formData,
+        })
+        const contentType = res.headers.get("content-type") || ""
+        if (!contentType.includes("application/json")) {
+          const text = await res.text()
+          throw new Error(`Server returned ${res.status}: ${text.slice(0, 140)}`)
+        }
+        data = await res.json()
+        if (!res.ok || data?.error) {
+          throw new Error(data?.error || `HTTP ${res.status}`)
+        }
       }
-      const data = await res.json()
-      if (!res.ok || data.error) {
-        alert("Upload error: " + (data.error || `HTTP ${res.status}`))
-      } else {
-        setUploadResult(data)
-        // Sync the right-side panel to the overall video analysis result
-        const isVideoFatigued = data.overall_decision === "Fatigued"
-        const pFat = data.fatigue_window_percentage
-        const pEng = 100 - pFat
-        setIsFatigued(isVideoFatigued)
-        setPrediction(data.overall_decision)
-        setEngagedProb(pEng)
-        setFatiguedProb(pFat)
-        setBufferLen(16)
-        setStatusSub(
-          isVideoFatigued
-            ? `Fatigue detected in ${pFat.toFixed(1)}% of sampled windows across this session.`
-            : `Subject appears alert across ${pEng.toFixed(1)}% of sampled windows.`
-        )
+
+      if (!data) {
+        throw new Error("Empty analysis result")
       }
+
+      setUploadResult(data)
+      const isVideoFatigued = data.overall_decision === "Fatigued"
+      const pFat = data.fatigue_window_percentage
+      const pEng = 100 - pFat
+      setIsFatigued(isVideoFatigued)
+      setPrediction(data.overall_decision)
+      setEngagedProb(pEng)
+      setFatiguedProb(pFat)
+      setBufferLen(16)
+      setStatusSub(
+        isVideoFatigued
+          ? `Fatigue detected in ${pFat.toFixed(1)}% of sampled windows across this session.`
+          : `Subject appears alert across ${pEng.toFixed(1)}% of sampled windows.`
+      )
     } catch (err: unknown) {
       console.error(err)
       alert("Analysis failed: " + (err instanceof Error ? err.message : String(err)))
     } finally {
       setUploading(false)
+      setUploadProgress(0)
       e.target.value = ""
     }
   }
@@ -528,12 +691,15 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
 
               {uploading && (
                 <div className="w-full mt-6 text-left">
-                  <div className="flex items-center justify-between text-xs text-indigo-300 font-mono mb-2">
-                    <span>Extracting windows & running Morpheus inference...</span>
-                    <span>Processing</span>
+                  <div className="flex items-center justify-between text-xs text-indigo-400 font-mono mb-2">
+                    <span>{statusSub}</span>
+                    <span>{uploadProgress}%</span>
                   </div>
-                  <div className="w-full h-2 bg-white/5 rounded-full overflow-hidden">
-                    <div className="h-full bg-gradient-to-r from-indigo-500 to-pink-500 animate-pulse w-3/4 rounded-full"></div>
+                  <div className="w-full h-2 bg-white/10 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-indigo-500 to-pink-500 transition-all duration-300 rounded-full"
+                      style={{ width: `${Math.max(8, uploadProgress)}%` }}
+                    ></div>
                   </div>
                 </div>
               )}
