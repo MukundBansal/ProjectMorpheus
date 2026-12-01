@@ -3,6 +3,7 @@ Interactive real-time webcam and video file drowsiness/engagement estimation pow
 """
 import base64
 from collections import deque
+import gc
 import io
 import os
 from pathlib import Path
@@ -48,7 +49,7 @@ app = FastAPI(title="Morpheus – Temporal Vision Demo")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -68,15 +69,8 @@ CLASSES = meta["classes"]  # ['Engaged', 'Fatigued']
 FRAME_COUNT = meta["frames"]  # 16
 CROP_SIZE = meta["size"]  # 112
 
-# MediaPipe FaceMesh for Eye Aspect Ratio (EAR), Yawn Detection & Face Tracking
+# Single shared MediaPipe FaceMesh (static_image_mode=True avoids cross-session state and saves RAM)
 FACE_MESH = mp.solutions.face_mesh.FaceMesh(
-    static_image_mode=False,
-    max_num_faces=1,
-    refine_landmarks=False,
-    min_detection_confidence=0.35,
-    min_tracking_confidence=0.35,
-)
-VIDEO_FACE_MESH = mp.solutions.face_mesh.FaceMesh(
     static_image_mode=True,
     max_num_faces=1,
     refine_landmarks=False,
@@ -459,7 +453,7 @@ async def analyze_video(file: UploadFile = File(...)):
         for p_i in probe_indices:
             fr = frames[p_i]
             fr_rgb = cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)
-            m_res = VIDEO_FACE_MESH.process(fr_rgb)
+            m_res = FACE_MESH.process(fr_rgb)
             if m_res.multi_face_landmarks:
                 lms = m_res.multi_face_landmarks[0].landmark
                 fh, fw = fr.shape[:2]
@@ -489,21 +483,10 @@ async def analyze_video(file: UploadFile = File(...)):
         else:
             last_box = box
 
-        # Batch the 8 face crops through the CNN once, then interpolate to 16 steps for LSTM
-        norm_crops = []
-        for fr in frames:
-            cr = crop_face_frame(fr, box, size=CROP_SIZE)
-            rgb = cv2.cvtColor(cr, cv2.COLOR_BGR2RGB)
-            norm_crops.append((rgb.astype(np.float32) / 255.0 - MEAN) / STD)
-
-        x_batch = torch.from_numpy(np.stack(norm_crops).transpose(0, 3, 1, 2)).to(DEVICE)
-        with torch.no_grad():
-            if hasattr(model, "backbone"):
-                feats = model.pool(model.backbone(x_batch)).flatten(1)
-            else:
-                feats = model.proj(model.pool(model.features(x_batch)).flatten(1))
+        # Extract 1 frame at a time to keep peak activation memory low on 512 MB instances
+        win_feats = torch.stack([_extract_frame_feature(crop_face_frame(fr, box, size=CROP_SIZE)) for fr in frames])
         interp_idx = np.linspace(0, len(frames) - 1, FRAME_COUNT).astype(int)
-        probs = _classify_features(feats[interp_idx].cpu())
+        probs = _classify_features(win_feats[interp_idx])
 
         p_fatigued = float(probs[CLASSES.index("Fatigued")]) if "Fatigued" in CLASSES else float(probs[1])
         avg_win_ear = float(np.mean(ears)) if ears else None
@@ -515,6 +498,9 @@ async def analyze_video(file: UploadFile = File(...)):
             "face_detected": True,
             "_avg_ear": avg_win_ear,
         })
+
+    frame_cache.clear()
+    gc.collect()
 
     if not results:
         return JSONResponse({"error": "Video too short or unreadable"}, status_code=400)

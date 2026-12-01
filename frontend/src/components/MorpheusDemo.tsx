@@ -287,6 +287,12 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
     formData.append("file", file)
 
     try {
+      // Wake up remote Render backend first on a lightweight GET before sending the video file
+      if (API_BASE) {
+        setStatusSub("Connecting to inference backend (cold starts can take ~45s)...")
+        await fetch(`${API_BASE}/health`).catch(() => {})
+      }
+
       const res = await fetch(`${API_BASE}/api/analyze_video`, {
         method: "POST",
         body: formData,
