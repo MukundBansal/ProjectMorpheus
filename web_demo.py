@@ -375,48 +375,105 @@ async def reset_session(req: Dict[str, str]):
 @app.post("/api/analyze_video")
 async def analyze_video(file: UploadFile = File(...)):
     """Processes an uploaded video file through Morpheus and returns timeline predictions."""
-    with tempfile.NamedTemporaryFile(suffix=Path(file.filename).suffix, delete=False) as tmp:
-        contents = await file.read()
-        tmp.write(contents)
+    suffix = Path(file.filename or "video.mp4").suffix or ".mp4"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            tmp.write(chunk)
         tmp_path = tmp.name
 
     cap = cv2.VideoCapture(tmp_path)
     if not cap.isOpened():
+        Path(tmp_path).unlink(missing_ok=True)
         return JSONResponse({"error": "Unable to open video"}, status_code=400)
 
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    if fps <= 0 or fps > 120:
+        fps = 30.0
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    duration_sec = total_frames / max(fps, 1.0)
+    if total_frames <= 0:
+        cap.release()
+        Path(tmp_path).unlink(missing_ok=True)
+        return JSONResponse({"error": "Video too short or unreadable"}, status_code=400)
 
-    # Sample windows across video (e.g. 1 window every 5 seconds)
-    window_sec = 8.0  # 16 frames over 8 sec = 2 fps
-    step_sec = 4.0
-    n_windows = int(max(1, (duration_sec - window_sec) // step_sec + 1))
-    n_windows = min(n_windows, 25)  # cap at 25 windows for fast response
+    duration_sec = total_frames / fps
+    window_sec = min(8.0, max(1.0, duration_sec))
+    n_windows = min(10, int(max(1, (duration_sec - window_sec) // 4.0 + 1)))
+    if duration_sec <= window_sec or n_windows == 1:
+        window_starts = [0.0]
+    else:
+        window_starts = np.linspace(0.0, max(0.0, duration_sec - window_sec), n_windows).tolist()
+
+    # Sample 8 frames per window and interpolate 8 -> 16 features for fast CPU inference
+    WIN_SAMPLES = 8
+    win_specs = []
+    all_needed = set()
+    for start_t in window_starts:
+        idxs = []
+        for f_idx in range(WIN_SAMPLES):
+            t_sec = start_t + (f_idx / max(WIN_SAMPLES - 1, 1)) * min(window_sec, max(duration_sec - start_t, 0.5))
+            fi = int(np.clip(t_sec * fps, 0, total_frames - 1))
+            idxs.append(fi)
+            all_needed.add(fi)
+        win_specs.append((start_t, idxs))
+
+    # Decode only needed frames in one forward pass and downscale immediately to <= 320px
+    frame_cache: Dict[int, np.ndarray] = {}
+    cur_idx = 0
+    for target_idx in sorted(all_needed):
+        if target_idx - cur_idx > 150:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
+            cur_idx = target_idx
+        while cur_idx < target_idx:
+            if not cap.grab():
+                break
+            cur_idx += 1
+        if cur_idx == target_idx:
+            ok, fr = cap.read()
+            if not ok:
+                continue
+            cur_idx += 1
+            fh, fw = fr.shape[:2]
+            scale = min(1.0, 320.0 / max(fh, fw))
+            if scale < 1.0:
+                fr = cv2.resize(fr, (int(fw * scale), int(fh * scale)), interpolation=cv2.INTER_AREA)
+            frame_cache[target_idx] = fr
+
+    cap.release()
+    Path(tmp_path).unlink(missing_ok=True)
 
     results = []
     last_box = None
 
-    for w_idx in range(n_windows):
-        start_t = w_idx * step_sec
-        frames = []
-        for f_idx in range(FRAME_COUNT):
-            target_t = start_t + (f_idx / FRAME_COUNT) * window_sec
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(target_t * fps))
-            ok, fr = cap.read()
-            if not ok:
-                break
-            frames.append(fr)
-
-        if len(frames) < FRAME_COUNT:
+    for start_t, idxs in win_specs:
+        frames = [frame_cache[i] for i in idxs if i in frame_cache]
+        if len(frames) < 3:
             continue
 
-        # --- Face detection for this window ---
+        # Run FaceMesh on up to 3 frames per window for both face box & EAR
         box = None
-        for check_idx in [len(frames) // 2, 0, len(frames) - 1]:
-            box = detect_face_box(frames[check_idx])
-            if box is not None:
-                break
+        ears = []
+        probe_indices = sorted({0, len(frames) // 2, len(frames) - 1})
+        for p_i in probe_indices:
+            fr = frames[p_i]
+            fr_rgb = cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)
+            m_res = VIDEO_FACE_MESH.process(fr_rgb)
+            if m_res.multi_face_landmarks:
+                lms = m_res.multi_face_landmarks[0].landmark
+                fh, fw = fr.shape[:2]
+                if box is None:
+                    box = extract_face_box_from_landmarks(lms, fw, fh)
+                r_e = calculate_ear(lms, RIGHT_EYE_INDICES, float(fw), float(fh))
+                l_e = calculate_ear(lms, LEFT_EYE_INDICES, float(fw), float(fh))
+                ears.append((r_e + l_e) / 2.0)
+
+        if box is None:
+            for check_idx in [len(frames) // 2, 0, len(frames) - 1]:
+                box = detect_face_box(frames[check_idx])
+                if box is not None:
+                    break
 
         if box is None:
             if last_box is not None:
@@ -432,29 +489,21 @@ async def analyze_video(file: UploadFile = File(...)):
         else:
             last_box = box
 
-        norm_frames = []
-        ears = []
-        for f_i, fr in enumerate(frames):
-            # Sample EAR every 2nd frame using isolated static FaceMesh for speed
-            if f_i % 2 == 0:
-                fr_rgb = cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)
-                m_res = VIDEO_FACE_MESH.process(fr_rgb)
-                if m_res.multi_face_landmarks:
-                    lms = m_res.multi_face_landmarks[0].landmark
-                    fh, fw = fr.shape[:2]
-                    r_e = calculate_ear(lms, RIGHT_EYE_INDICES, float(fw), float(fh))
-                    l_e = calculate_ear(lms, LEFT_EYE_INDICES, float(fw), float(fh))
-                    ears.append((r_e + l_e) / 2.0)
-
+        # Batch the 8 face crops through the CNN once, then interpolate to 16 steps for LSTM
+        norm_crops = []
+        for fr in frames:
             cr = crop_face_frame(fr, box, size=CROP_SIZE)
             rgb = cv2.cvtColor(cr, cv2.COLOR_BGR2RGB)
-            norm_frames.append((rgb.astype(np.float32) / 255.0 - MEAN) / STD)
+            norm_crops.append((rgb.astype(np.float32) / 255.0 - MEAN) / STD)
 
-        x_np = np.stack(norm_frames).transpose(0, 3, 1, 2)
-        x_tensor = torch.from_numpy(x_np).unsqueeze(0).to(DEVICE)
+        x_batch = torch.from_numpy(np.stack(norm_crops).transpose(0, 3, 1, 2)).to(DEVICE)
         with torch.no_grad():
-            logits = model(x_tensor)
-            probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
+            if hasattr(model, "backbone"):
+                feats = model.pool(model.backbone(x_batch)).flatten(1)
+            else:
+                feats = model.proj(model.pool(model.features(x_batch)).flatten(1))
+        interp_idx = np.linspace(0, len(frames) - 1, FRAME_COUNT).astype(int)
+        probs = _classify_features(feats[interp_idx].cpu())
 
         p_fatigued = float(probs[CLASSES.index("Fatigued")]) if "Fatigued" in CLASSES else float(probs[1])
         avg_win_ear = float(np.mean(ears)) if ears else None
@@ -466,9 +515,6 @@ async def analyze_video(file: UploadFile = File(...)):
             "face_detected": True,
             "_avg_ear": avg_win_ear,
         })
-
-    cap.release()
-    Path(tmp_path).unlink(missing_ok=True)
 
     if not results:
         return JSONResponse({"error": "Video too short or unreadable"}, status_code=400)

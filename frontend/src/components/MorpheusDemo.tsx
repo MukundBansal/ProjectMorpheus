@@ -291,9 +291,14 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
         method: "POST",
         body: formData,
       })
+      const contentType = res.headers.get("content-type") || ""
+      if (!contentType.includes("application/json")) {
+        const text = await res.text()
+        throw new Error(`Server returned ${res.status}: ${text.slice(0, 140)}`)
+      }
       const data = await res.json()
-      if (data.error) {
-        alert("Upload error: " + data.error)
+      if (!res.ok || data.error) {
+        alert("Upload error: " + (data.error || `HTTP ${res.status}`))
       } else {
         setUploadResult(data)
         // Sync the right-side panel to the overall video analysis result
@@ -316,6 +321,7 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
       alert("Analysis failed: " + (err instanceof Error ? err.message : String(err)))
     } finally {
       setUploading(false)
+      e.target.value = ""
     }
   }
 
