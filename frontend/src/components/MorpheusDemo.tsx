@@ -51,7 +51,8 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
   const timerRef = useRef<number | null>(null)
   const audioCtxRef = useRef<AudioContext | null>(null)
   const lastAlertTime = useRef(0)
-  const prevTimeRef = useRef(performance.now())
+  const prevTimeRef = useRef(0)
+  const offCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const sessionId = useRef("session_" + Math.random().toString(36).substring(2, 9))
   const isProcessingRef = useRef(false)
 
@@ -95,6 +96,8 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
         await videoRef.current.play()
       }
       setIsCameraRunning(true)
+      prevTimeRef.current = 0
+      setFps(0)
       setStatusSub("Collecting initial 16-frame temporal sequence...")
 
       // Set canvas dimensions
@@ -103,8 +106,8 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
         overlayRef.current.height = videoRef.current.videoHeight || 480
       }
 
-      // Sample every 200ms (~5 fps) into sliding window for fast response
-      timerRef.current = window.setInterval(captureAndInferFrame, 200)
+      // Poll fast; isProcessingRef guarantees only 1 request is in-flight at a time
+      timerRef.current = window.setInterval(captureAndInferFrame, 100)
     } catch (err: unknown) {
       console.error("Failed to access camera", err)
       alert("Unable to open camera: " + (err instanceof Error ? err.message : String(err)) + "\n\nTip: You can also use the 'Video File Analysis' tab to upload pre-recorded clips!")
@@ -178,22 +181,29 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
 
     // Calculate real-time FPS
     const now = performance.now()
-    const delta = now - prevTimeRef.current
-    prevTimeRef.current = now
-    if (delta > 0) {
-      setFps((prev) => Math.round(prev * 0.8 + (1000 / delta) * 0.2))
+    if (prevTimeRef.current > 0) {
+      const delta = now - prevTimeRef.current
+      if (delta > 0) {
+        const inst = 1000 / delta
+        setFps((prev) => (prev === 0 ? Math.round(inst) : Math.round(prev * 0.7 + inst * 0.3)))
+      }
     }
+    prevTimeRef.current = now
 
-    const offCanvas = document.createElement("canvas")
-    offCanvas.width = 320
-    offCanvas.height = 240
+    if (!offCanvasRef.current) {
+      const c = document.createElement("canvas")
+      c.width = 240
+      c.height = 180
+      offCanvasRef.current = c
+    }
+    const offCanvas = offCanvasRef.current
     const offCtx = offCanvas.getContext("2d")
     if (!offCtx) {
       isProcessingRef.current = false
       return
     }
-    offCtx.drawImage(video, 0, 0, 320, 240)
-    const b64 = offCanvas.toDataURL("image/jpeg", 0.7)
+    offCtx.drawImage(video, 0, 0, 240, 180)
+    const b64 = offCanvas.toDataURL("image/jpeg", 0.6)
 
     try {
       const res = await fetch(`${API_BASE}/api/process_frame`, {
@@ -215,10 +225,10 @@ export default function MorpheusDemo({ theme = "dark" }: MorpheusDemoProps) {
           ctx.clearRect(0, 0, canvas.width, canvas.height)
           if (data.face_box) {
             const [fx, fy, fw, fh] = data.face_box
-            const scaleX = canvas.width / 320
-            const scaleY = canvas.height / 240
+            const scaleX = canvas.width / 240
+            const scaleY = canvas.height / 180
             // video is mirrored via CSS scaleX(-1), mirror coordinates on canvas
-            const drawX = (320 - (fx + fw)) * scaleX
+            const drawX = (240 - (fx + fw)) * scaleX
             const drawY = fy * scaleY
             const drawW = fw * scaleX
             const drawH = fh * scaleY
